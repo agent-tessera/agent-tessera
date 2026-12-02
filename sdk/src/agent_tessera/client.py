@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -14,7 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import wraps
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Literal, Self, TypeVar, cast
 from uuid import uuid4
@@ -2874,12 +2875,22 @@ def _write_call(
 
 
 def _sdk_version() -> str:
-    """Return the installed SDK version.
+    """Return the SDK version recorded in audit events.
+
+    Prefers the loaded package ``__version__`` so editable installs stay in
+    sync after a version bump (``importlib.metadata`` can lag until reinstall).
 
     Returns:
         The package version string.
     """
-    return version("agent-tessera")
+    loaded = sys.modules.get("agent_tessera")
+    package_version = getattr(loaded, "__version__", None)
+    if isinstance(package_version, str) and package_version:
+        return package_version
+    try:
+        return version("agent-tessera")
+    except PackageNotFoundError:
+        return "0.0.0"
 
 
 __all__ = ["Tessera"]

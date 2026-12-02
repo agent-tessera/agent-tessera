@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-02
+
+### Changed
+
+- Docs site and README lead with identity, mandate, and monitor/control, not
+  only default-deny permissions and the audit log.
+- Package Homepages and Documentation URLs point at `https://agent-tessera.dev/`,
+  with search keywords for agent identity, permissions, and audit.
+
+### Fixed
+
+- Audit `sdk_version` follows the package `__version__` on editable installs,
+  so it stays correct after a version bump without reinstalling.
+
 ## [0.9.0] - 2026-11-26
 
 ### Added

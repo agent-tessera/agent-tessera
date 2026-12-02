@@ -5,20 +5,23 @@
 [![Python](https://img.shields.io/pypi/pyversions/agent-tessera)](https://pypi.org/project/agent-tessera/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-**Default-deny permissions and a tamper-evident audit log for AI agents,
-whatever LLM they call.**
+**Identity, permissions, and control for AI agents** — short-lived credentials,
+a default-deny mandate, and a tamper-evident audit trail, whatever LLM they
+call.
 
 ![A policy allows files.read only; the agent's shell.run call is blocked, the audit log verifies, and verification fails after one event is edited](docs/assets/demo.gif)
 
-Write what an agent may do in a short YAML file. Agent Tessera checks every
-model call, tool call, and agent-to-agent call against it, in your process,
-with no network round trip. Everything it decides is written to a hash-chained
-audit log you can verify.
+Wrap your agent with a small Python SDK. Agent Tessera gives it a verifiable
+identity (with the server), checks every model call, tool call, and
+agent-to-agent call against a YAML mandate in your process, and writes a
+hash-chained audit log you can verify. The optional control plane adds a
+registry, quotas, approvals, a kill switch, and a web console.
 
+- **Identity:** short-lived, signed credentials per agent (with the server).
 - **Mandate:** plain-YAML, default-deny permissions over models, tools, data,
   and other agents, plus quotas and approvals.
-- **Audit:** a hash-chained log, with optional OpenTelemetry export.
-- **Identity:** short-lived, signed credentials per agent (with the server).
+- **Monitor:** a hash-chained audit log, footprint, and optional OpenTelemetry
+  export.
 - **Control:** a registry, a kill switch, and a web console (with the server).
 - **Provider neutral:** OpenAI, Anthropic, Bedrock, Gemini, LiteLLM, plus
   LangChain, MCP, the OpenAI Agents SDK, and CrewAI.
@@ -177,7 +180,7 @@ To build the API reference locally: `uv run mkdocs serve`.
 
 ## Status and roadmap
 
-Agent Tessera is at version 0.9.0 and in alpha. Expect API changes before 1.0,
+Agent Tessera is at version 0.9.1 and in alpha. Expect API changes before 1.0,
 and read [CHANGELOG.md](CHANGELOG.md) when you upgrade.
 
 Planned before 1.0: a stable API and policy format, agent-to-agent identity

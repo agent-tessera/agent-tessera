@@ -9,6 +9,16 @@
 
 {% block extrahead %}
   <meta name="theme-color" content="#070b10">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Agent Tessera">
+  <meta property="og:title" content="Agent Tessera">
+  <meta property="og:description" content="Identity, permissions, and control for AI agents — short-lived credentials, a default-deny mandate, and a tamper-evident audit trail.">
+  <meta property="og:url" content="{{ config.site_url }}">
+  <meta property="og:image" content="{{ config.site_url }}assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Agent Tessera">
+  <meta name="twitter:description" content="Identity, permissions, and control for AI agents — short-lived credentials, a default-deny mandate, and a tamper-evident audit trail.">
+  <meta name="twitter:image" content="{{ config.site_url }}assets/social-preview.png">
 {% endblock %}
 
 {% block header %}
@@ -50,9 +60,11 @@
       <div class="ts-hero-copy">
         <h1>Agent Tessera</h1>
         <p class="ts-lead">
-          <span class="ts-teal">Default-deny permissions</span> and a
-          <span class="ts-teal">tamper-evident audit log</span> for AI agents,
-          whatever LLM they call.
+          <span class="ts-teal">Identity</span>,
+          <span class="ts-teal">permissions</span>, and
+          <span class="ts-teal">control</span> for AI agents —
+          short-lived credentials, a default-deny mandate, and a
+          tamper-evident audit trail, whatever LLM they call.
         </p>
         <div class="ts-install-row">
           <button class="ts-install" type="button" data-copy="pip install agent-tessera">
@@ -69,19 +81,19 @@
     </section>
 
     <section class="ts-section" aria-labelledby="ts-does">
-      <h2 id="ts-does">What it decides, before the call runs</h2>
+      <h2 id="ts-does">Identity, mandate, and control</h2>
       <div class="ts-cards">
         <article>
-          <h3>Default deny</h3>
-          <p>Anything the policy does not allow is denied before the function runs. One decision order, documented and tested.</p>
+          <h3>Identity</h3>
+          <p>Register each agent. With the server, short-lived signed credentials prove who is calling — not a static API key shared across processes.</p>
         </article>
         <article>
-          <h3>Tamper-evident audit</h3>
-          <p>Every decision is hash-chained. <code>tessera audit verify</code> catches an edit after the fact.</p>
+          <h3>Mandate</h3>
+          <p>A plain YAML policy, default deny. Models, tools, data, and other agents are checked in-process before the call runs.</p>
         </article>
         <article>
-          <h3>In your process</h3>
-          <p>No network call per decision. The optional server adds registration, signed bundles, a kill switch, and a console.</p>
+          <h3>Monitor and control</h3>
+          <p>A hash-chained audit log, footprint of what a run touched, quotas, approvals, and a kill switch from the optional control plane.</p>
         </article>
       </div>
     </section>

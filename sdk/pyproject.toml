@@ -1,13 +1,24 @@
 [project]
 name = "agent-tessera"
 dynamic = ["version"]
-description = "Identity, permissions, and governance for AI agents, whatever LLM they call."
+description = "Identity, permissions, and control for AI agents, whatever LLM they call."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Agent Tessera contributors" }]
-keywords = ["ai-agents", "governance", "identity", "llm", "policy", "guardrails"]
+keywords = [
+    "ai-agents",
+    "agent-identity",
+    "permissions",
+    "audit",
+    "control",
+    "governance",
+    "llm",
+    "policy",
+    "langchain",
+    "mcp",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -29,8 +40,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/agent-tessera/agent-tessera"
-Documentation = "https://github.com/agent-tessera/agent-tessera/tree/main/docs"
+Homepage = "https://agent-tessera.dev/"
+Documentation = "https://agent-tessera.dev/"
 Repository = "https://github.com/agent-tessera/agent-tessera"
 Issues = "https://github.com/agent-tessera/agent-tessera/issues"
 Changelog = "https://github.com/agent-tessera/agent-tessera/blob/main/CHANGELOG.md"
