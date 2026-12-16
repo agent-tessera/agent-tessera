@@ -1,0 +1,16 @@
+apiVersion: tessera/v1
+kind: AgentPolicy
+metadata:
+  agent: orchestrator
+  environment: dev
+spec:
+  tools:
+    allow: ["web.search", "files.read"]
+  agents:
+    may_spawn:
+      - template: helper
+        max_concurrent: 2
+        max_per_run: 4
+        tools:
+          allow: ["web.search"]
+          deny: ["shell.*"]

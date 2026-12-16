@@ -124,6 +124,75 @@ def refresh(client: httpx.Client, access_token: str) -> RuntimeCredential:
     return _credential(response)
 
 
+def spawn_credential(
+    client: httpx.Client,
+    *,
+    access_token: str,
+    template: str,
+    instance_id: str,
+    run_id: str | None,
+) -> RuntimeCredential:
+    """Ask the control plane for a child runtime JWT.
+
+    Args:
+        client: Open HTTP client.
+        access_token: Parent runtime JWT.
+        template: Template agent name.
+        instance_id: Instance id chosen for the child.
+        run_id: Active run, or `None` when the parent has no task.
+
+    Returns:
+        The issued credential for the template agent.
+
+    Raises:
+        ServerError: If the server rejects the grant. A spawn refusal uses
+            `spawn not_granted`, `spawn limit`, or `spawn instance_revoked`.
+        RemoteError: If the server cannot be reached or returns 5xx.
+    """
+    body: dict[str, object] = {
+        "grant_type": "spawn",
+        "template": template,
+        "instance_id": instance_id,
+        "host": socket.gethostname(),
+        "runtime": _RUNTIME,
+    }
+    if run_id is not None:
+        body["run_id"] = run_id
+    response = request(
+        client,
+        "POST",
+        "/v1/token",
+        json_body=body,
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    if response.status_code == httpx.codes.FORBIDDEN:
+        raise _spawn_refused(response)
+    return _credential(response)
+
+
+def _spawn_refused(response: httpx.Response) -> ServerError:
+    """Turn a spawn denial into an error the client can map.
+
+    Args:
+        response: 403 response from `POST /v1/token`.
+
+    Returns:
+        `ServerError` whose message is `spawn` plus the error code.
+    """
+    code = "not_granted"
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            reported = error.get("code")
+            if reported in {"not_granted", "limit", "instance_revoked"}:
+                code = str(reported)
+    return ServerError(f"spawn {code}")
+
+
 def _bind(body: dict[str, object], bound_supervisor: str | None) -> None:
     """Add an instance supervisor to a token request.
 
@@ -169,4 +238,4 @@ def _credential(response: httpx.Response) -> RuntimeCredential:
     return RuntimeCredential(access, expires_in, agent_id, agent, environment)
 
 
-__all__ = ["RuntimeCredential", "bootstrap", "refresh", "server_is_dev"]
+__all__ = ["RuntimeCredential", "bootstrap", "refresh", "server_is_dev", "spawn_credential"]

@@ -131,7 +131,7 @@ def test_upgrade_from_0011_backfills_and_downgrade_restores(legacy_url: str) -> 
         engine.dispose()
 
         command.upgrade(config, "head")
-        assert database_revision(legacy_url) == "0013"
+        assert database_revision(legacy_url) == "0014"
     engine = make_engine(legacy_url)
     try:
         with engine.connect() as connection:

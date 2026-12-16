@@ -11,7 +11,12 @@ from sqlalchemy.orm import Session
 from tessera_server.api.deps import get_session
 from tessera_server.api.errors import ApiError
 from tessera_server.services.delegation import exchange_token, is_exchange
-from tessera_server.services.registry import grant_dev, grant_refresh, grant_registration
+from tessera_server.services.registry import (
+    grant_dev,
+    grant_refresh,
+    grant_registration,
+    grant_spawn,
+)
 from tessera_server.services.workload import grant_workload
 
 _SESSION = Depends(get_session)
@@ -29,6 +34,7 @@ class _TokenBody(BaseModel):
         "workload",
         "token-exchange",
         "urn:ietf:params:oauth:grant-type:token-exchange",
+        "spawn",
     ]
     registration_token: str | None = None
     assertion: str | None = None
@@ -38,6 +44,8 @@ class _TokenBody(BaseModel):
     host: str | None = None
     runtime: dict[str, str] | None = None
     agent: str | None = Field(default=None, pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    template: str | None = Field(default=None, pattern=r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+    run_id: str | None = Field(default=None, min_length=1, max_length=64)
     environment: str | None = None
     bound_supervisor: str | None = Field(default=None, max_length=200)
 
@@ -94,6 +102,19 @@ def token_router() -> APIRouter:
                 instance_id=body.instance_id,
                 runtime=dict(body.runtime or {}),
                 bound_supervisor=body.bound_supervisor,
+            )
+        if body.grant_type == "spawn":
+            if body.template is None or body.instance_id is None or body.host is None:
+                raise ApiError(422, "invalid_request", "spawn grant is incomplete")
+            return grant_spawn(
+                session,
+                settings,
+                token=_bearer(request),
+                template=body.template,
+                instance_id=body.instance_id,
+                host=body.host,
+                runtime=dict(body.runtime or {}),
+                run_id=body.run_id,
             )
         if body.grant_type == "refresh":
             return grant_refresh(session, settings, _bearer(request))

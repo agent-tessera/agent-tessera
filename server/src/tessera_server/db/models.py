@@ -83,6 +83,8 @@ class Instance(Base):
     host: Mapped[str] = mapped_column(String(255), default="")
     runtime: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
     bound_supervisor: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    parent_instance_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)

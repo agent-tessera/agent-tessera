@@ -180,11 +180,12 @@ To build the API reference locally: `uv run mkdocs serve`.
 
 ## Status and roadmap
 
-Agent Tessera is at version 0.9.1 and in alpha. Expect API changes before 1.0,
+Agent Tessera is at version 0.10.0 and in alpha. Expect API changes before 1.0,
 and read [CHANGELOG.md](CHANGELOG.md) when you upgrade.
 
-Planned before 1.0: a stable API and policy format, agent-to-agent identity
-with A2A Agent Cards, and sub-agent spawning with permission attenuation.
+Planned before 1.0: a stable API and policy format, and agent-to-agent identity
+with A2A Agent Cards. Sub-agent spawning with permission attenuation is in
+0.10.0.
 Later: a gateway mode for agents you cannot modify, and a TypeScript SDK.
 Larger integrations (SAML, SCIM, Slack or Teams approvals, SIEM connectors)
 are not built yet and are open for contributors.

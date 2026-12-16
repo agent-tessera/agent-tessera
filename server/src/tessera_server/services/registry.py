@@ -8,10 +8,15 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol, TypeVar, cast
 
 import jwt
+import yaml
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from agent_tessera.errors import PolicyError
+from agent_tessera.policy.loader import parse_policy
+from agent_tessera.policy.matching import matches_pattern
+from agent_tessera.policy.models import AgentPolicy, SpawnGrant
 from tessera_server.api.errors import ApiError
 from tessera_server.config import Settings
 from tessera_server.db.models import (
@@ -377,6 +382,10 @@ def transition_agent(
         raise ApiError(409, "no_policy", "agent has no policy")
     row.status = {"activate": "active", "suspend": "suspended", "retire": "retired"}[action]
     moment = (now or utcnow)()
+    if action == "suspend":
+        parents = session.scalars(select(Instance).where(Instance.agent_id == row.id)).all()
+        for parent in parents:
+            _revoke_spawned(session, parent.id, actor=actor, now=lambda: moment)
     if action != "retire":
         session.add(
             Revocation(
@@ -484,6 +493,7 @@ def revoke_instance(
         raise ApiError(404, "not_found", "instance not found")
     row.revoked = True
     moment = (now or utcnow)()
+    _revoke_spawned(session, row.id, actor=actor, now=lambda: moment)
     revocation = Revocation(
         kind="instance_revoked",
         agent_id=row.agent_id,
@@ -660,7 +670,9 @@ def grant_refresh(
         raise ApiError(403, "instance_revoked", "instance is revoked")
     instance.last_heartbeat_at = moment
     agent.last_seen_at = moment
-    return _access_token(session, settings, agent, instance.id, now)
+    raw_act = claims.get("act")
+    act = raw_act if isinstance(raw_act, dict) else None
+    return _access_token(session, settings, agent, instance.id, now, act=act)
 
 
 def _registration(session: Session, token: str, moment: datetime) -> RegistrationToken:
@@ -757,6 +769,222 @@ def _check_supervisor(value: str | None) -> str | None:
     return value
 
 
+def grant_spawn(
+    session: Session,
+    settings: Settings,
+    *,
+    token: str,
+    template: str,
+    instance_id: str,
+    host: str,
+    runtime: dict[str, object],
+    run_id: str | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> dict[str, object]:
+    """Issue a runtime JWT for a child of a registered template.
+
+    The parent runtime token must belong to an active instance. The parent's
+    policy must grant `template` through `agents.may_spawn`. The child token
+    names the template and nests the parent in `act`.
+
+    Args:
+        session: Open database session.
+        settings: Issuer and token lifetime.
+        token: Parent runtime JWT.
+        template: Template agent name in the parent's environment.
+        instance_id: Instance id chosen for the child.
+        host: Host name reported for the child.
+        runtime: Runtime description stored on the child.
+        run_id: Run the spawn counts against. Required when the grant sets
+            `max_per_run`.
+        now: Clock for expiry, heartbeats, and the JWT.
+
+    Returns:
+        The token response document for the template agent.
+
+    Raises:
+        ApiError: Status 401 when the parent token is not valid, 403 when the
+            parent or template cannot spawn or a cap is reached, 404 when the
+            template is not registered, or 422 when a per-run cap has no run.
+    """
+    moment = (now or utcnow)()
+    try:
+        claims = verify_runtime_token(session, settings, token, now=lambda: moment)
+    except ValueError as err:
+        raise ApiError(401, "invalid_token", "runtime token is not valid") from err
+    parent_id = claims.get("agent_id")
+    parent_instance = claims.get("inst")
+    if not isinstance(parent_id, str) or not isinstance(parent_instance, str):
+        raise ApiError(401, "invalid_token", "runtime token is not valid")
+    parent = session.get(Agent, parent_id)
+    instance = session.get(Instance, parent_instance)
+    if parent is None or instance is None or instance.agent_id != parent.id:
+        raise ApiError(401, "invalid_token", "runtime token is not valid")
+    _require_active(parent)
+    if instance.revoked:
+        raise ApiError(403, "instance_revoked", "instance is revoked")
+    template_agent = session.scalar(
+        select(Agent).where(Agent.name == template, Agent.environment == parent.environment)
+    )
+    if template_agent is None:
+        raise ApiError(404, "not_found", "template is not registered")
+    _require_active(template_agent)
+    grant = _matching_spawn(session, parent, template)
+    if grant.max_per_run is not None and run_id is None:
+        raise ApiError(422, "invalid_request", "spawn requires a run")
+    _require_spawn_room(session, instance.id, template_agent.id, grant, run_id)
+    if session.get(Instance, instance_id) is not None:
+        raise ApiError(409, "conflict", "instance already exists")
+    _record_instance(
+        session,
+        template_agent,
+        instance_id,
+        host,
+        runtime=runtime,
+        moment=moment,
+        parent_instance_id=instance.id,
+        parent_run_id=run_id,
+    )
+    raw_act = claims.get("act")
+    act = _parent_act(settings, parent, raw_act if isinstance(raw_act, dict) else None)
+    return _access_token(session, settings, template_agent, instance_id, now, act=act)
+
+
+def _matching_spawn(session: Session, agent: Agent, template: str) -> SpawnGrant:
+    """Return the first spawn grant that names a template.
+
+    Args:
+        session: Open database session.
+        agent: Parent agent.
+        template: Template agent name.
+
+    Returns:
+        The matching grant.
+
+    Raises:
+        ApiError: Status 403 when the parent has no usable grant.
+    """
+    document = _stored_policy(session, agent)
+    if document is None:
+        raise ApiError(403, "not_granted", "spawn is not granted")
+    for grant in document.spec.agents.may_spawn:
+        if matches_pattern(template, grant.template):
+            return grant
+    raise ApiError(403, "not_granted", "spawn is not granted")
+
+
+def _stored_policy(session: Session, agent: Agent) -> AgentPolicy | None:
+    """Parse the policy linked to an agent.
+
+    Args:
+        session: Open database session.
+        agent: Agent whose current policy to read.
+
+    Returns:
+        The document, or `None` when it is missing or not an agent policy.
+    """
+    if agent.policy_id is None:
+        return None
+    row = session.get(Policy, agent.policy_id)
+    if row is None:
+        return None
+    try:
+        loaded = yaml.safe_load(row.yaml)
+    except yaml.YAMLError:
+        return None
+    try:
+        document = parse_policy(loaded)
+    except PolicyError:
+        return None
+    if not isinstance(document, AgentPolicy):
+        return None
+    return document
+
+
+def _require_spawn_room(
+    session: Session,
+    parent_instance_id: str,
+    template_id: str,
+    grant: SpawnGrant,
+    run_id: str | None,
+) -> None:
+    """Reject a spawn that would pass a concurrency or per-run cap.
+
+    Args:
+        session: Open database session.
+        parent_instance_id: Parent instance.
+        template_id: Template agent id.
+        grant: Matching spawn grant.
+        run_id: Run the spawn counts against, or `None`.
+
+    Raises:
+        ApiError: Status 403 `limit` when a cap is already reached.
+    """
+    if grant.max_concurrent is None and grant.max_per_run is None:
+        return
+    rows = session.scalars(
+        select(Instance).where(
+            Instance.parent_instance_id == parent_instance_id,
+            Instance.agent_id == template_id,
+            Instance.revoked.is_(False),
+        )
+    ).all()
+    if grant.max_concurrent is not None and len(rows) >= grant.max_concurrent:
+        raise ApiError(403, "limit", "spawn limit reached")
+    if grant.max_per_run is not None and run_id is not None:
+        used = sum(1 for row in rows if row.parent_run_id == run_id)
+        if used >= grant.max_per_run:
+            raise ApiError(403, "limit", "spawn limit reached")
+
+
+def _parent_act(
+    settings: Settings,
+    agent: Agent,
+    inner: dict[str, object] | None,
+) -> dict[str, object]:
+    """Nest the parent outside any actor chain it already carried.
+
+    Args:
+        settings: Organization used in the agent URI.
+        agent: Parent agent.
+        inner: `act` from the parent token. `None` stops the chain.
+
+    Returns:
+        The child token's `act` object.
+    """
+    act: dict[str, object] = {
+        "sub": f"tessera://{settings.org}/{agent.environment}/{agent.name}",
+    }
+    if inner is not None:
+        act["act"] = inner
+    return act
+
+
+def _revoke_spawned(
+    session: Session,
+    parent_instance_id: str,
+    *,
+    actor: str,
+    now: Callable[[], datetime],
+) -> None:
+    """Revoke every live child of one instance.
+
+    Args:
+        session: Open database session.
+        parent_instance_id: Instance whose children should stop.
+        actor: Audit actor.
+        now: Clock for the revocation rows.
+    """
+    children = session.scalars(
+        select(Instance).where(
+            Instance.parent_instance_id == parent_instance_id,
+            Instance.revoked.is_(False),
+        )
+    ).all()
+    for child in children:
+        revoke_instance(session, child.id, actor=actor, reason="parent revoked", now=now)
+
+
 def _record_instance(
     session: Session,
     agent: Agent,
@@ -766,6 +994,8 @@ def _record_instance(
     runtime: dict[str, object],
     moment: datetime,
     bound_supervisor: str | None = None,
+    parent_instance_id: str | None = None,
+    parent_run_id: str | None = None,
 ) -> None:
     """Create or refresh an instance and stamp the agent as seen.
 
@@ -778,6 +1008,9 @@ def _record_instance(
         moment: Current time.
         bound_supervisor: Supervisor to store. `None` leaves the current
             value in place.
+        parent_instance_id: Parent instance for a spawned child. Stored only
+            when the row is created.
+        parent_run_id: Run the spawn counts against. Stored only on create.
 
     Raises:
         ApiError: Status 401 when the instance belongs to another agent, or
@@ -796,6 +1029,8 @@ def _record_instance(
                 host=host,
                 runtime=runtime,
                 bound_supervisor=bound_supervisor,
+                parent_instance_id=parent_instance_id,
+                parent_run_id=parent_run_id,
                 started_at=moment,
                 last_heartbeat_at=moment,
                 revoked=False,
@@ -999,7 +1234,7 @@ def _instance(row: Instance) -> dict[str, object]:
     Returns:
         The instance document.
     """
-    return {
+    body: dict[str, object] = {
         "id": row.id,
         "host": row.host,
         "runtime": row.runtime,
@@ -1008,6 +1243,9 @@ def _instance(row: Instance) -> dict[str, object]:
         "last_heartbeat_at": _iso(row.last_heartbeat_at),
         "revoked": row.revoked,
     }
+    if row.parent_instance_id is not None:
+        body["parent_instance_id"] = row.parent_instance_id
+    return body
 
 
 def _orphaned(session: Session, row: Agent) -> bool:

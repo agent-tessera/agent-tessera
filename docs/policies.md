@@ -112,6 +112,7 @@ than allowing the call through.
 | `max_chain_depth` | none | Most agents in a chain that reaches this one, including this agent. Omit it for no limit. |
 | `allow_reentry` | `false` | Whether this agent may appear twice in one chain. |
 | `caller_constraint` | `own` | `own`, `intersect`, or a list of `{callers, constraint}` rules. The first matching rule wins. `intersect` allows an action only when every agent in the chain also grants it. |
+| `may_spawn` | `[]` | Templates this agent may start with `spawn`. Each entry has `template` (a glob; the first match wins) and may set `max_concurrent`, `max_per_run`, and `models`, `tools`, `data`, and `agents` narrowings. A narrowing `allow` is intersected with the parent and the template. A narrowing `deny` is always applied. Empty `allow` adds no constraint. |
 
 Those grants travel in the policy bundle. The server adds them when any
 agent in the same environment uses `intersect`. A chain member with no grants there
@@ -124,6 +125,14 @@ denied with `chain_too_deep`. A second visit is denied with `chain_reentry`
 unless `allow_reentry` is true. `delegation.principal: required` denies a
 hop that has no principal (`principal_required`). `forbidden` denies a call
 that has one (`principal_forbidden`).
+
+`spawn` starts a child of a template named in `may_spawn`. The child can
+only do what the template, the parent, and the grant's narrowing all allow.
+`policies/examples/spawn-parent.yaml` allows `web.search` and may spawn
+`helper`. A helper that also allows `shell.run` still cannot call it.
+When the parent holds a runtime credential, the child also gets its own
+instance and a credential that names the parent. It still enforces the
+narrowed policy locally.
 
 ### `spec.supervision`
 

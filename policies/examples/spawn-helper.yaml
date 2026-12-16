@@ -1,0 +1,8 @@
+apiVersion: tessera/v1
+kind: AgentPolicy
+metadata:
+  agent: helper
+  environment: dev
+spec:
+  tools:
+    allow: ["web.search", "shell.run", "files.read"]

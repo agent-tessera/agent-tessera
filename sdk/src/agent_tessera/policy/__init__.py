@@ -3,7 +3,7 @@
 Import the schema types, YAML loaders, and evaluator from this package.
 """
 
-from agent_tessera.policy.effective import EffectivePolicy, build_effective_policy
+from agent_tessera.policy.effective import EffectivePolicy, attenuate, build_effective_policy
 from agent_tessera.policy.evaluator import RuntimeState, evaluate
 from agent_tessera.policy.loader import (
     load_agent_policy,
@@ -50,6 +50,8 @@ from agent_tessera.policy.models import (
     RiskTier,
     RunLimits,
     Selector,
+    SpawnGrant,
+    SpawnNarrowing,
     SupervisionSpec,
     SupervisorAllowLists,
     SupervisorGrants,
@@ -99,11 +101,14 @@ __all__ = [
     "RunLimits",
     "RuntimeState",
     "Selector",
+    "SpawnGrant",
+    "SpawnNarrowing",
     "SupervisionSpec",
     "SupervisorAllowLists",
     "SupervisorGrants",
     "SupervisorGrantsMetadata",
     "SupervisorGrantsSpec",
+    "attenuate",
     "build_effective_policy",
     "evaluate",
     "load_agent_policy",

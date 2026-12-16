@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from types import MappingProxyType
 
 from agent_tessera.errors import PolicyError
@@ -21,7 +22,10 @@ from agent_tessera.policy.models import (
     EffectsSpec,
     EffectTag,
     OnMissing,
+    PrincipalMode,
     QuotaSpec,
+    SpawnGrant,
+    SpawnNarrowing,
     parse_duration,
 )
 from agent_tessera.types import ActionKind
@@ -300,6 +304,12 @@ class EffectivePolicy:
         supervision_required: Whether a missing supervisor denies every action.
         max_unacknowledged_seconds: Shortest dead-man duration, in seconds.
             `None` disables it.
+        spawn_grants: Templates this agent may start. Empty grants no spawn.
+        attenuation_allows: Extra allow sets a spawned child must also match.
+            Empty for every policy that was not produced by `attenuate`.
+            Each mapping lists globs by action kind. A kind that is present
+            must match one of its globs. A kind that is absent is not further
+            narrowed.
     """
 
     agent: str
@@ -329,6 +339,8 @@ class EffectivePolicy:
     )
     supervision_required: bool = False
     max_unacknowledged_seconds: int | None = None
+    spawn_grants: tuple[SpawnGrant, ...] = ()
+    attenuation_allows: tuple[Mapping[ActionKind, tuple[str, ...]], ...] = ()
 
 
 def build_effective_policy(
@@ -403,6 +415,7 @@ def build_effective_policy(
         cap_to_supervisor=agent.spec.supervision.cap_to_supervisor,
         supervision_required=_supervision_required(agent, applicable),
         max_unacknowledged_seconds=_ack_limit(agent, applicable),
+        spawn_grants=agent.spec.agents.may_spawn,
     )
 
 
@@ -1100,6 +1113,595 @@ def _version(agent: AgentPolicy, baselines: Sequence[BaselinePolicy]) -> str:
     return f"sha256:{digest}"
 
 
+_AUTONOMY_RANK = {"assistive": 0, "interactive": 1, "supervised": 2, "autonomous": 3}
+_NO_MATCH = "\x00"
+_NARROWING_KINDS: tuple[tuple[ActionKind, str], ...] = (
+    (ActionKind.MODEL, "models"),
+    (ActionKind.TOOL, "tools"),
+    (ActionKind.DATA, "data"),
+    (ActionKind.AGENT, "agents"),
+)
+
+
+def attenuate(
+    parent: EffectivePolicy,
+    template: EffectivePolicy,
+    grant: SpawnGrant,
+) -> EffectivePolicy:
+    """Build the policy a spawned child is allowed to enforce.
+
+    The child starts from the template and then loses anything the parent
+    does not grant, plus the grant's own allow intersection and denies.
+    Numeric limits take the smaller value. The child's spawn grants are the
+    template grants that sit inside the parent's grants, with the smaller
+    concurrency caps.
+
+    Args:
+        parent: Effective policy of the agent calling `spawn`.
+        template: Effective policy of the registered template.
+        grant: The `may_spawn` entry that authorized this spawn.
+
+    Returns:
+        The attenuated policy. Its version is a digest of the two inputs
+        and the grant.
+
+    Example:
+        ```python
+        from agent_tessera.policy.effective import attenuate, build_effective_policy
+        from agent_tessera.policy.models import AgentPolicy
+
+        parent = build_effective_policy(
+            AgentPolicy.model_validate(
+                {
+                    "apiVersion": "tessera/v1",
+                    "kind": "AgentPolicy",
+                    "metadata": {"agent": "orchestrator"},
+                    "spec": {
+                        "tools": {"allow": ["web.search"]},
+                        "agents": {"may_spawn": [{"template": "helper"}]},
+                    },
+                }
+            )
+        )
+        template = build_effective_policy(
+            AgentPolicy.model_validate(
+                {
+                    "apiVersion": "tessera/v1",
+                    "kind": "AgentPolicy",
+                    "metadata": {"agent": "helper"},
+                    "spec": {"tools": {"allow": ["web.search", "shell.run"]}},
+                }
+            )
+        )
+        child = attenuate(parent, template, parent.spawn_grants[0])
+        assert child.agent == "helper"
+        assert child.attenuation_allows
+        ```
+    """
+    groups: list[Mapping[ActionKind, tuple[str, ...]]] = [_grant_patterns(parent)]
+    restriction = _restriction_allows(grant)
+    if restriction is not None:
+        groups.append(restriction)
+    return replace(
+        template,
+        version=_attenuated_version(parent, template, grant),
+        deny=_merge_denies(template, parent, grant),
+        delegation=_tighter_delegation(parent.delegation, template.delegation),
+        max_steps_per_task=_min_limit(parent.max_steps_per_task, template.max_steps_per_task),
+        tokens_per_day=_min_limit(parent.tokens_per_day, template.tokens_per_day),
+        cost_usd_per_day=_min_limit(parent.cost_usd_per_day, template.cost_usd_per_day),
+        calls_per_minute=_merge_rates(parent.calls_per_minute, template.calls_per_minute),
+        required_guardrails=_merge_guardrails(
+            parent.required_guardrails,
+            template.required_guardrails,
+        ),
+        capture_content=parent.capture_content and template.capture_content,
+        controls=_tighter_controls(parent.controls, template.controls),
+        max_chain_depth=_min_optional_int(parent.max_chain_depth, template.max_chain_depth),
+        allow_reentry=parent.allow_reentry and template.allow_reentry,
+        cap_to_supervisor=parent.cap_to_supervisor or template.cap_to_supervisor,
+        supervisor_grants=_spawn_supervisor_grants(parent, template),
+        supervision_required=parent.supervision_required or template.supervision_required,
+        max_unacknowledged_seconds=_min_optional_int(
+            parent.max_unacknowledged_seconds,
+            template.max_unacknowledged_seconds,
+        ),
+        spawn_grants=_narrow_spawns(parent.spawn_grants, template.spawn_grants),
+        attenuation_allows=tuple(groups),
+    )
+
+
+def _grant_patterns(policy: EffectivePolicy) -> Mapping[ActionKind, tuple[str, ...]]:
+    """Return the globs that grant each action kind.
+
+    Approval rules that grant are included. Baseline approval rules do not
+    grant, so they are left out.
+
+    Args:
+        policy: Effective policy whose grants form one attenuation set.
+
+    Returns:
+        Allow globs for every action kind. An empty tuple grants nothing
+        of that kind.
+    """
+    grouped: dict[ActionKind, tuple[str, ...]] = {}
+    for kind in ActionKind:
+        patterns = [rule.pattern for rule in policy.allow[kind]]
+        patterns.extend(rule.pattern for rule in policy.approvals[kind] if rule.grants)
+        grouped[kind] = tuple(patterns)
+    return MappingProxyType(grouped)
+
+
+def _restriction_allows(grant: SpawnGrant) -> Mapping[ActionKind, tuple[str, ...]] | None:
+    """Return the grant's extra allow intersection, if it has one.
+
+    Args:
+        grant: Spawn grant that may narrow the child.
+
+    Returns:
+        Globs for the kinds the grant lists under `allow`. `None` when every
+        allow list is empty.
+    """
+    grouped: dict[ActionKind, tuple[str, ...]] = {}
+    for kind, _name in _NARROWING_KINDS:
+        allow = _narrowing(grant, kind).allow
+        if allow:
+            grouped[kind] = allow
+    if not grouped:
+        return None
+    return MappingProxyType(grouped)
+
+
+def _narrowing(grant: SpawnGrant, kind: ActionKind) -> SpawnNarrowing:
+    """Return the narrowing for one action kind.
+
+    Args:
+        grant: Spawn grant.
+        kind: Action kind to read.
+
+    Returns:
+        The matching narrowing.
+    """
+    options = {
+        ActionKind.MODEL: grant.models,
+        ActionKind.TOOL: grant.tools,
+        ActionKind.DATA: grant.data,
+        ActionKind.AGENT: grant.agents,
+    }
+    return options[kind]
+
+
+def _merge_denies(
+    template: EffectivePolicy,
+    parent: EffectivePolicy,
+    grant: SpawnGrant,
+) -> Mapping[ActionKind, tuple[PatternRule, ...]]:
+    """Unite template, parent, and grant denies.
+
+    Args:
+        template: Template policy.
+        parent: Parent policy.
+        grant: Spawn grant whose `deny` lists are added last.
+
+    Returns:
+        Deny rules for every action kind.
+    """
+    denied: dict[ActionKind, tuple[PatternRule, ...]] = {}
+    names = dict(_NARROWING_KINDS)
+    for kind in ActionKind:
+        rules = list(template.deny[kind])
+        rules.extend(parent.deny[kind])
+        rules.extend(
+            PatternRule(pattern, f"spawn:{names[kind]}.deny[{index}]")
+            for index, pattern in enumerate(_narrowing(grant, kind).deny)
+        )
+        denied[kind] = tuple(rules)
+    return MappingProxyType(denied)
+
+
+def _tighter_delegation(parent: Delegation, template: Delegation) -> Delegation:
+    """Return the delegation settings both policies allow.
+
+    Args:
+        parent: Parent delegation.
+        template: Template delegation.
+
+    Returns:
+        A delegation the child cannot use more widely than either source.
+    """
+    if parent.user_groups and template.user_groups:
+        groups = tuple(sorted(set(parent.user_groups) & set(template.user_groups)))
+    elif parent.user_groups:
+        groups = parent.user_groups
+    else:
+        groups = template.user_groups
+    principal: PrincipalMode
+    if "forbidden" in {parent.principal, template.principal}:
+        principal = "forbidden"
+    elif "required" in {parent.principal, template.principal}:
+        principal = "required"
+    else:
+        principal = "optional"
+    return Delegation(
+        allow_on_behalf_of=parent.allow_on_behalf_of and template.allow_on_behalf_of,
+        user_groups=groups,
+        principal=principal,
+    )
+
+
+def _min_limit(left: LimitValue | None, right: LimitValue | None) -> LimitValue | None:
+    """Return the smaller numeric limit.
+
+    Args:
+        left: One source's limit. `None` sets no limit.
+        right: The other source's limit. `None` sets no limit.
+
+    Returns:
+        The limit with the smaller value, or the only one that is set.
+    """
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return left if left.value <= right.value else right
+
+
+def _min_optional_int(left: int | None, right: int | None) -> int | None:
+    """Return the smaller integer cap.
+
+    Args:
+        left: One cap. `None` sets no cap.
+        right: The other cap. `None` sets no cap.
+
+    Returns:
+        The smaller cap, or the only one that is set.
+    """
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return min(left, right)
+
+
+def _merge_rates(
+    parent: tuple[tuple[str, LimitValue], ...],
+    template: tuple[tuple[str, LimitValue], ...],
+) -> tuple[tuple[str, LimitValue], ...]:
+    """Keep the smaller per-minute cap for each pattern.
+
+    Args:
+        parent: Parent call caps.
+        template: Template call caps.
+
+    Returns:
+        Caps sorted by pattern. A pattern set on only one side is kept.
+    """
+    rates: dict[str, LimitValue] = {}
+    for pattern, limit in (*template, *parent):
+        current = rates.get(pattern)
+        if current is None or limit.value < current.value:
+            rates[pattern] = limit
+    return tuple(sorted(rates.items()))
+
+
+def _merge_guardrails(
+    parent: tuple[RequiredGuardrail, ...],
+    template: tuple[RequiredGuardrail, ...],
+) -> tuple[RequiredGuardrail, ...]:
+    """Unite required guardrails and keep the stricter missing-action.
+
+    Args:
+        parent: Parent guardrails.
+        template: Template guardrails.
+
+    Returns:
+        Guardrails sorted by name.
+    """
+    by_name: dict[str, RequiredGuardrail] = {}
+    for item in (*template, *parent):
+        current = by_name.get(item.name)
+        if current is None or _STRICTNESS[item.on_missing] > _STRICTNESS[current.on_missing]:
+            by_name[item.name] = item
+    return tuple(by_name[name] for name in sorted(by_name))
+
+
+def _tighter_controls(parent: EffectiveControls, template: EffectiveControls) -> EffectiveControls:
+    """Return controls the child cannot exceed.
+
+    Args:
+        parent: Parent controls.
+        template: Template controls.
+
+    Returns:
+        Controls with the smaller numeric caps, the less autonomous level,
+        and the union of effect denies and quotas.
+    """
+    return replace(
+        template,
+        autonomy=_lower_autonomy(parent.autonomy, template.autonomy),
+        active_hours=_tighter_window(parent.active_hours, template.active_hours),
+        max_output_tokens=_min_limit(parent.max_output_tokens, template.max_output_tokens),
+        max_input_tokens=_min_limit(parent.max_input_tokens, template.max_input_tokens),
+        max_tool_arg_bytes=_min_limit(parent.max_tool_arg_bytes, template.max_tool_arg_bytes),
+        max_in_flight_model_calls=_min_limit(
+            parent.max_in_flight_model_calls,
+            template.max_in_flight_model_calls,
+        ),
+        max_in_flight_tool_calls=_min_limit(
+            parent.max_in_flight_tool_calls,
+            template.max_in_flight_tool_calls,
+        ),
+        max_concurrent_runs=_min_limit(parent.max_concurrent_runs, template.max_concurrent_runs),
+        run_max_duration=_min_limit(parent.run_max_duration, template.run_max_duration),
+        run_max_steps=_min_limit(parent.run_max_steps, template.run_max_steps),
+        run_max_cost_usd=_min_limit(parent.run_max_cost_usd, template.run_max_cost_usd),
+        quotas=template.quotas + parent.quotas,
+        circuit_breaker=_tighter_breaker(parent.circuit_breaker, template.circuit_breaker),
+        effect_deny=_union_tags(template.effect_deny, parent.effect_deny),
+        effect_require_approval=_union_tags(
+            template.effect_require_approval,
+            parent.effect_require_approval,
+        ),
+        effect_classify=template.effect_classify + parent.effect_classify,
+    )
+
+
+def _lower_autonomy(parent: str, template: str) -> str:
+    """Return the less autonomous of two levels.
+
+    Args:
+        parent: Parent autonomy level.
+        template: Template autonomy level.
+
+    Returns:
+        The level with the lower rank. An unknown level stays the template.
+    """
+    parent_rank = _AUTONOMY_RANK.get(parent)
+    template_rank = _AUTONOMY_RANK.get(template)
+    if parent_rank is None or template_rank is None:
+        return template
+    return parent if parent_rank <= template_rank else template
+
+
+def _tighter_window(
+    parent: OperatingWindow | None,
+    template: OperatingWindow | None,
+) -> OperatingWindow | None:
+    """Return the operating window the child must stay inside.
+
+    Args:
+        parent: Parent window. `None` means the parent may act at any time.
+        template: Template window. `None` means the template may act at any time.
+
+    Returns:
+        The only window that is set. When both are set, the parent window.
+    """
+    if parent is None:
+        return template
+    return parent
+
+
+def _tighter_breaker(
+    parent: CircuitLimit | None,
+    template: CircuitLimit | None,
+) -> CircuitLimit | None:
+    """Return the breaker that opens sooner.
+
+    Args:
+        parent: Parent breaker. `None` disables it.
+        template: Template breaker. `None` disables it.
+
+    Returns:
+        The breaker with the smaller denial count. `revoke_run` wins when
+        either source asks for it. `None` only when both are unset.
+    """
+    if parent is None:
+        return template
+    if template is None:
+        return parent
+    denials = parent if parent.denials <= template.denials else template
+    action = "revoke_run" if "revoke_run" in {parent.action, template.action} else "suspend"
+    return CircuitLimit(
+        denials.denials,
+        min(parent.window_seconds, template.window_seconds),
+        action,
+        denials.rule,
+    )
+
+
+def _union_tags(
+    first: tuple[tuple[EffectTag, str], ...],
+    second: tuple[tuple[EffectTag, str], ...],
+) -> tuple[tuple[EffectTag, str], ...]:
+    """Unite effect-tag rules, keeping the first rule for each tag.
+
+    Args:
+        first: Tags that take priority.
+        second: Tags added when they are not already present.
+
+    Returns:
+        The combined tag rules.
+    """
+    seen: set[str] = set()
+    united: list[tuple[EffectTag, str]] = []
+    for tag, rule in (*first, *second):
+        if tag in seen:
+            continue
+        seen.add(tag)
+        united.append((tag, rule))
+    return tuple(united)
+
+
+def _spawn_supervisor_grants(
+    parent: EffectivePolicy,
+    template: EffectivePolicy,
+) -> Mapping[str, Mapping[ActionKind, tuple[str, ...]]]:
+    """Return the supervisor grants a capped child must match.
+
+    Args:
+        parent: Parent policy.
+        template: Template policy.
+
+    Returns:
+        The parent's grants when the parent caps calls, otherwise the
+        template's grants.
+    """
+    if parent.cap_to_supervisor:
+        return parent.supervisor_grants
+    return template.supervisor_grants
+
+
+def _narrow_spawns(
+    parent: tuple[SpawnGrant, ...],
+    template: tuple[SpawnGrant, ...],
+) -> tuple[SpawnGrant, ...]:
+    """Drop template spawn grants the parent does not cover.
+
+    Args:
+        parent: Grants the parent holds.
+        template: Grants the template holds.
+
+    Returns:
+        Template grants whose template glob sits inside a parent grant,
+        with the smaller caps and the united narrowing.
+    """
+    kept: list[SpawnGrant] = []
+    for grant in template:
+        ceiling = _covering_grant(parent, grant.template)
+        if ceiling is None:
+            continue
+        kept.append(_stricter_grant(grant, ceiling))
+    return tuple(kept)
+
+
+def _covering_grant(grants: tuple[SpawnGrant, ...], template: str) -> SpawnGrant | None:
+    """Return the first parent grant that covers a template glob.
+
+    Args:
+        grants: Parent spawn grants.
+        template: Template glob from the child grant.
+
+    Returns:
+        The covering grant, or `None` when the child could spawn something
+        the parent cannot.
+    """
+    for grant in grants:
+        if _pattern_within(template, grant.template):
+            return grant
+    return None
+
+
+def _pattern_within(child: str, parent: str) -> bool:
+    """Return whether every name matching `child` also matches `parent`.
+
+    A literal child name is tested against the parent glob. A child glob is
+    kept only when it equals the parent glob, or the parent glob is `*`.
+    That refuses a child glob that might name something outside the parent.
+
+    Args:
+        child: Template glob on the nested grant.
+        parent: Template glob on the parent grant.
+
+    Returns:
+        `True` when the child grant is inside the parent grant.
+    """
+    if parent == "*":
+        return True
+    if any(char in "*?[" for char in child):
+        return child == parent
+    if any(char in "*?[" for char in parent):
+        return fnmatchcase(child, parent)
+    return child == parent
+
+
+def _stricter_grant(grant: SpawnGrant, ceiling: SpawnGrant) -> SpawnGrant:
+    """Intersect one spawn grant with the parent grant that covers it.
+
+    Args:
+        grant: Template grant.
+        ceiling: Parent grant that covers `grant.template`.
+
+    Returns:
+        A grant the child cannot use more widely than either source.
+    """
+    return grant.model_copy(
+        update={
+            "max_concurrent": _min_optional_int(grant.max_concurrent, ceiling.max_concurrent),
+            "max_per_run": _min_optional_int(grant.max_per_run, ceiling.max_per_run),
+            "models": _stricter_narrowing(grant.models, ceiling.models),
+            "tools": _stricter_narrowing(grant.tools, ceiling.tools),
+            "data": _stricter_narrowing(grant.data, ceiling.data),
+            "agents": _stricter_narrowing(grant.agents, ceiling.agents),
+        }
+    )
+
+
+def _stricter_narrowing(child: SpawnNarrowing, ceiling: SpawnNarrowing) -> SpawnNarrowing:
+    """Intersect two narrowings.
+
+    Args:
+        child: Template narrowing.
+        ceiling: Parent narrowing.
+
+    Returns:
+        The united denies and the allow lists that both sides accept.
+        An empty intersection allows nothing of that kind.
+    """
+    return SpawnNarrowing(
+        allow=_narrow_allow(child.allow, ceiling.allow),
+        deny=tuple(dict.fromkeys((*child.deny, *ceiling.deny))),
+    )
+
+
+def _narrow_allow(child: tuple[str, ...], ceiling: tuple[str, ...]) -> tuple[str, ...]:
+    """Intersect two allow lists.
+
+    Args:
+        child: Template allow globs. Empty adds no constraint.
+        ceiling: Parent allow globs. Empty adds no constraint.
+
+    Returns:
+        The globs that remain. A single unmatchable glob when both lists
+        were non-empty and nothing survived.
+    """
+    if not ceiling:
+        return child
+    if not child:
+        return ceiling
+    kept = [pattern for pattern in child if any(_pattern_within(pattern, cap) for cap in ceiling)]
+    if kept:
+        return tuple(kept)
+    return (_NO_MATCH,)
+
+
+def _attenuated_version(
+    parent: EffectivePolicy,
+    template: EffectivePolicy,
+    grant: SpawnGrant,
+) -> str:
+    """Hash the inputs that define an attenuated policy.
+
+    Args:
+        parent: Parent policy.
+        template: Template policy.
+        grant: Spawn grant that authorized the child.
+
+    Returns:
+        `sha256:` plus 64 hex characters.
+    """
+    canonical = json.dumps(
+        {
+            "grant": grant.model_dump(mode="json"),
+            "parent": parent.version,
+            "template": template.version,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    return f"sha256:{digest}"
+
+
 __all__ = [
     "ApprovalPatternRule",
     "CircuitLimit",
@@ -1110,5 +1712,6 @@ __all__ = [
     "PatternRule",
     "QuotaLimit",
     "RequiredGuardrail",
+    "attenuate",
     "build_effective_policy",
 ]

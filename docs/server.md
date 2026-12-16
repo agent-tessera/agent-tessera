@@ -430,6 +430,13 @@ use that cache. A background thread refreshes the credential and polls for a
 new bundle. Another thread follows `GET /v1/revocations/stream` and uploads
 events to `POST /v1/events`.
 
+`spawn` from a connected client asks `POST /v1/token` with
+`grant_type: spawn`. The child gets its own instance and a runtime
+credential whose `act` claim names the parent. It still enforces the
+narrowed policy locally. Revoking the parent instance, or suspending the
+parent agent, revokes the child. If the server cannot be reached, fail-closed
+aborts the spawn and fail-open continues with a local child.
+
 Events stay in memory until an upload fails, then they are written under
 `TESSERA_SPOOL_DIR` (default `.tessera/spool`) and sent when the server is
 reachable again. `close()` writes a stop event and flushes. A local

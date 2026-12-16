@@ -17,9 +17,12 @@ from pydantic import (
     Field,
     PositiveFloat,
     PositiveInt,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     StringConstraints,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -352,8 +355,64 @@ class CallerConstraintRule(BaseModel):
     constraint: CallerConstraint
 
 
+class SpawnNarrowing(BaseModel):
+    """Further narrow one kind of resource on a spawned child.
+
+    An empty `allow` adds no grant intersection. A non-empty `allow` is
+    intersected with the parent and the template. `deny` entries are always
+    added.
+
+    Attributes:
+        allow: Globs the child must also match. Empty adds no constraint.
+        deny: Globs the child must refuse.
+
+    Example:
+        ```python
+        narrowing = SpawnNarrowing(allow=("web.search",), deny=("shell.*",))
+        assert narrowing.allow == ("web.search",)
+        ```
+    """
+
+    model_config = _MODEL_CONFIG
+
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+
+
+class SpawnGrant(BaseModel):
+    """Allow a parent to start one template, within limits and restrictions.
+
+    Attributes:
+        template: Glob matched against the template agent name.
+        max_concurrent: Most children for this grant that may be open at once.
+            `None` sets no concurrency cap.
+        max_per_run: Most children for this grant that one run may start.
+            `None` sets no run cap.
+        models: Extra model allow intersection and denies.
+        tools: Extra tool allow intersection and denies.
+        data: Extra data-scope allow intersection and denies.
+        agents: Extra agent-call allow intersection and denies.
+
+    Example:
+        ```python
+        grant = SpawnGrant(template="researcher", max_concurrent=2)
+        assert grant.max_per_run is None
+        ```
+    """
+
+    model_config = _MODEL_CONFIG
+
+    template: str = Field(min_length=1)
+    max_concurrent: PositiveInt | None = None
+    max_per_run: PositiveInt | None = None
+    models: SpawnNarrowing = Field(default_factory=SpawnNarrowing)
+    tools: SpawnNarrowing = Field(default_factory=SpawnNarrowing)
+    data: SpawnNarrowing = Field(default_factory=SpawnNarrowing)
+    agents: SpawnNarrowing = Field(default_factory=SpawnNarrowing)
+
+
 class AgentRules(BaseModel):
-    """Control which agents this agent may call and be called by.
+    """Control which agents this agent may call, be called by, and spawn.
 
     Attributes:
         may_invoke: Globs for agents this agent may call.
@@ -363,11 +422,13 @@ class AgentRules(BaseModel):
         allow_reentry: Whether this agent may appear twice in one chain.
         caller_constraint: `own`, `intersect`, or a list of per-caller rules.
             `own` is the default.
+        may_spawn: Templates this agent may start. Empty grants no spawn.
 
     Example:
         ```python
         rules = AgentRules(caller_constraint="intersect", max_chain_depth=3)
         assert rules.allow_reentry is False
+        assert rules.may_spawn == ()
         ```
     """
 
@@ -378,6 +439,31 @@ class AgentRules(BaseModel):
     max_chain_depth: PositiveInt | None = None
     allow_reentry: bool = False
     caller_constraint: CallerConstraint | tuple[CallerConstraintRule, ...] = "own"
+    may_spawn: tuple[SpawnGrant, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_spawn(
+        self,
+        handler: SerializerFunctionWrapHandler,
+        _info: SerializationInfo,
+    ) -> dict[str, object]:
+        """Leave `may_spawn` out of the dump when the agent cannot spawn.
+
+        Args:
+            handler: Pydantic serializer for this model.
+            _info: Serialization context. Unused.
+
+        Returns:
+            The serialized rules. Policies that do not spawn keep the digest
+            they had before `may_spawn` existed.
+        """
+        raw = handler(self)
+        if not isinstance(raw, dict):
+            return {}
+        data: dict[str, object] = dict(raw)
+        if not data.get("may_spawn"):
+            data.pop("may_spawn", None)
+        return data
 
 
 class Delegation(BaseModel):
@@ -1324,5 +1410,7 @@ __all__ = [
     "RiskTier",
     "RunLimits",
     "Selector",
+    "SpawnGrant",
+    "SpawnNarrowing",
     "parse_duration",
 ]

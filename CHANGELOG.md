@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+
+- `Tessera.spawn(template)` returns an in-process child whose policy is the
+  template narrowed by the parent and by the matching `agents.may_spawn`
+  grant. Policies that omit `may_spawn` are unchanged and cannot spawn.
+  When the parent is connected to a control plane, the child registers its
+  own instance and receives a runtime credential whose `act` claim names the
+  parent. Offline, the child stays local.
+
 ## [0.9.1] - 2026-12-02
 
 ### Changed

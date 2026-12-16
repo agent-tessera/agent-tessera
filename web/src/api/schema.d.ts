@@ -2690,7 +2690,7 @@ export interface components {
              * Grant Type
              * @enum {string}
              */
-            grant_type: "registration" | "refresh" | "dev" | "workload" | "token-exchange" | "urn:ietf:params:oauth:grant-type:token-exchange";
+            grant_type: "registration" | "refresh" | "dev" | "workload" | "token-exchange" | "urn:ietf:params:oauth:grant-type:token-exchange" | "spawn";
             /** Registration Token */
             registration_token?: string | null;
             /** Assertion */
@@ -2709,6 +2709,10 @@ export interface components {
             } | null;
             /** Agent */
             agent?: string | null;
+            /** Template */
+            template?: string | null;
+            /** Run Id */
+            run_id?: string | null;
             /** Environment */
             environment?: string | null;
             /** Bound Supervisor */

@@ -19,7 +19,7 @@ from tessera_server.services.audit import append_audit
 from tessera_server.services.keys import rotate_keys
 from tessera_server.services.secrets import create_admin_key, parse_secret, rotate_admin_key
 
-_HEAD = "0013"
+_HEAD = "0014"
 
 
 class _Parser(argparse.ArgumentParser):

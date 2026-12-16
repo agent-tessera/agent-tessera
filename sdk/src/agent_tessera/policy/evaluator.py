@@ -140,6 +140,7 @@ def evaluate(
         or _when_delegation_denied(policy, action)
         or _when_guardrail_missing(policy, action, current)
         or _when_not_granted(grant)
+        or _when_attenuated(policy, action)
         or _when_supervisor_capped(policy, action, current)
         or _when_peer_grant_denied(policy, action, current)
         or _when_quota_unavailable(policy, action, current)
@@ -441,6 +442,32 @@ def _rule_matches(rule: CallerConstraintRule, caller: str) -> bool:
         `True` when one of the rule's globs matches.
     """
     return any(matches_pattern(caller, pattern) for pattern in rule.callers)
+
+
+def _when_attenuated(policy: EffectivePolicy, action: Action) -> _Outcome | None:
+    """Return a denial when a spawned child is outside an attenuation set.
+
+    An empty `attenuation_allows` changes nothing. Each set lists extra globs
+    the action must match. A kind missing from a set is not narrowed by that
+    set. A kind present with no matching glob is not granted.
+
+    Args:
+        policy: Effective policy. Only spawned children carry attenuation sets.
+        action: Action being evaluated.
+
+    Returns:
+        The not-granted denial, or `None` when every set allows the action.
+    """
+    if not policy.attenuation_allows:
+        return None
+    for grants in policy.attenuation_allows:
+        patterns = grants.get(action.kind)
+        if patterns is None:
+            continue
+        if any(matches_pattern(action.resource, pattern) for pattern in patterns):
+            continue
+        return (Effect.DENY, Reason.NOT_GRANTED, "spawn:attenuation")
+    return None
 
 
 def _when_not_granted(grant: str | None) -> _Outcome | None:

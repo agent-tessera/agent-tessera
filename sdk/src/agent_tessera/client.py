@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Literal, Self, TypeVar, cast
+from typing import Literal, NoReturn, Self, TypeVar, cast
 from uuid import uuid4
 
 import httpx
@@ -53,10 +54,16 @@ from agent_tessera.effects import EffectLedger, classify_effect
 from agent_tessera.errors import ApprovalRequired, ConfigError, Denied, ServerError, TesseraError
 from agent_tessera.limits import LimitTracker
 from agent_tessera.otel import CallSpan, configure, set_attributes, start_call_span, trace_span
-from agent_tessera.policy.effective import EffectivePolicy, QuotaLimit, build_effective_policy
+from agent_tessera.policy.effective import (
+    EffectivePolicy,
+    QuotaLimit,
+    attenuate,
+    build_effective_policy,
+)
 from agent_tessera.policy.evaluator import RuntimeState, evaluate
 from agent_tessera.policy.loader import load_agent_policy, load_baseline_policy
-from agent_tessera.policy.models import AgentPolicy, BaselinePolicy
+from agent_tessera.policy.matching import matches_pattern
+from agent_tessera.policy.models import SLUG, AgentPolicy, BaselinePolicy, SpawnGrant
 from agent_tessera.pricing import (
     PriceTable,
     claim_unknown_model,
@@ -75,7 +82,12 @@ from agent_tessera.quotas import (
     usage_amount,
 )
 from agent_tessera.registry.store import LocalRegistry
-from agent_tessera.remote.connection import ServerConnection, ServerSettings, resolve_server
+from agent_tessera.remote.connection import (
+    REFRESH_FRACTION,
+    ServerConnection,
+    ServerSettings,
+    resolve_server,
+)
 from agent_tessera.remote.custody import (
     HeldKey,
     inject_provider_key,
@@ -83,7 +95,8 @@ from agent_tessera.remote.custody import (
     restore_provider_keys,
 )
 from agent_tessera.remote.events import EventUploader, remote_event
-from agent_tessera.remote.http import RemoteError
+from agent_tessera.remote.http import RemoteError, _new_http_client
+from agent_tessera.remote.identity import RuntimeCredential, refresh, spawn_credential
 from agent_tessera.remote.leases import LeaseKeeper, QuotaKeeper
 from agent_tessera.remote.stream import RevocationListener
 from agent_tessera.supervision import resolve_supervisor
@@ -113,6 +126,7 @@ F = TypeVar("F", bound=Callable[..., object])
 T = TypeVar("T")
 ApprovalHandler = Callable[[Decision], bool]
 _ApprovalMode = Literal["handler", "server", "raise"]
+_RUN_ID_LIMIT = 64
 _APPROVAL_POLL = 0.05
 _APPROVAL_GRACE = 1.0
 _STATUS_OK = 200
@@ -174,6 +188,20 @@ class Tessera:
     _bound_supervisor: str | None = None
     _registry_supervisors: tuple[str, ...] = ()
     _wrapped_clients: list[object] | None = None
+    _parent: Tessera | None
+    _inherited_task: Task | None
+    _inherited_principal: Principal | None
+    _inherited_chain: tuple[str, ...]
+    _parent_instance_id: str | None
+    _owns_audit: bool
+    _spawn_lock: threading.Lock
+    _spawn_open: dict[str, int]
+    _spawn_runs: dict[tuple[str, str], int]
+    _children: list[Tessera]
+    _spawn_key: str | None
+    _spawn_http: httpx.Client | None
+    _spawn_credential: RuntimeCredential | None
+    _spawn_refresh_at: float
 
     def __init__(
         self,
@@ -226,6 +254,7 @@ class Tessera:
                 is closed.
         """
         self._agent = agent
+        self._init_spawn_state()
         self._instance_id = uuid4().hex
         configure()
         self._approval_handler = approval_handler
@@ -528,6 +557,16 @@ class Tessera:
         return self._instance_id
 
     @property
+    def parent_instance_id(self) -> str | None:
+        """Return the instance that spawned this client.
+
+        Returns:
+            The parent's instance id, or `None` when this client was not
+            spawned.
+        """
+        return self._parent_instance_id
+
+    @property
     def policy(self) -> EffectivePolicy | None:
         """Return the effective policy.
 
@@ -555,6 +594,9 @@ class Tessera:
             revocation stream, or a rejected refresh says so. `resume` clears
             only the local flag.
         """
+        parent = self._parent
+        if parent is not None and (parent.suspended or parent._closed):
+            return True
         return (
             self._suspended
             or self._registry_suspended
@@ -594,6 +636,8 @@ class Tessera:
         """
         self._watch_registry()
         prepared = _with_principal(action)
+        if prepared.principal is None and self._inherited_principal is not None:
+            prepared = replace(prepared, principal=self._inherited_principal)
         special = self._server_decision(prepared)
         if special is not None:
             self._write_decision(special, capture_content=False)
@@ -708,7 +752,7 @@ class Tessera:
             token: str | None = None
             if self._connection is not None:
                 token = self._connection.access_token()
-            task = current_task(self._instance_id)
+            task = self._active_task()
             run_id = None if task is None else task.id
             for key, value in chain_headers(
                 access_token=token,
@@ -813,7 +857,7 @@ class Tessera:
                 client.record_effect("zendesk:ticket/123", reversible=True, undo="zendesk.reopen")
             ```
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         run_id = None if task is None else task.id
         record = self._effects.append(ref, reversible=reversible, undo=undo, run_id=run_id)
         fields: dict[str, object] = {
@@ -862,6 +906,111 @@ class Tessera:
         if user_token is not None and self._connection is not None:
             return self._exchange_principal(user, groups, user_token)
         return use_principal(Principal(user, frozenset(groups)))
+
+    def spawn(
+        self,
+        template: str,
+        *,
+        policy: str | Path | AgentPolicy | None = None,
+        baselines: Sequence[str | Path | BaselinePolicy] | None = None,
+    ) -> Tessera:
+        """Start a child client whose policy cannot exceed this agent's.
+
+        The child is an instance of `template`. Its effective policy is the
+        template, intersected with this agent's policy and with the matching
+        `may_spawn` grant. It keeps this run, principal, and supervisor, and
+        it stops when this client is suspended or closed or the run is revoked.
+        The child enforces the narrowed policy in process. When this client
+        holds a runtime credential, the child also receives its own instance
+        and a credential whose actor is this agent. Offline, or when the
+        control plane cannot be reached and fail mode is open, the child
+        stays local.
+
+        Args:
+            template: Registered template agent name.
+            policy: Template policy object or file. When omitted, the local
+                registry must contain `template` in this agent's environment.
+            baselines: Baselines applied to the template before attenuation.
+
+        Returns:
+            The child client. Close it, or close this client, to release its
+            concurrency slot. The per-run count is not released on close.
+
+        Raises:
+            ConfigError: If this client is closed, has no policy, `template`
+                is not an agent name, or the template policy cannot be loaded.
+            Denied: If no `may_spawn` grant matches, a concurrency or
+                per-run cap is already reached, or the control plane refuses
+                the spawn.
+            ServerError: In server mode with fail mode closed, if the control
+                plane cannot be reached or rejects the grant for another reason.
+
+        Example:
+            ```python
+            from agent_tessera import AgentPolicy, Tessera
+            from agent_tessera.types import Action
+
+            parent_policy = AgentPolicy.model_validate(
+                {
+                    "apiVersion": "tessera/v1",
+                    "kind": "AgentPolicy",
+                    "metadata": {"agent": "orchestrator"},
+                    "spec": {
+                        "tools": {"allow": ["web.search"]},
+                        "agents": {"may_spawn": [{"template": "helper"}]},
+                    },
+                }
+            )
+            helper = AgentPolicy.model_validate(
+                {
+                    "apiVersion": "tessera/v1",
+                    "kind": "AgentPolicy",
+                    "metadata": {"agent": "helper"},
+                    "spec": {"tools": {"allow": ["web.search", "shell.run"]}},
+                }
+            )
+            with Tessera("orchestrator", policy=parent_policy, audit_path="audit.jsonl") as parent:
+                child = parent.spawn("helper", policy=helper)
+                child.enforce(Action.tool("web.search"))
+            ```
+        """
+        if self._closed:
+            raise ConfigError("client is closed")
+        if self._policy is None:
+            raise ConfigError("policy is required")
+        if re.fullmatch(SLUG, template) is None:
+            raise ConfigError(f"template {template} is not an agent name")
+        grant = self._spawn_grant(template)
+        if grant is None:
+            self._refuse_spawn(template, Reason.NOT_GRANTED)
+        loaded = self._load_template(template, policy)
+        key, run_id = self._reserve_spawn(template, grant)
+        instance_id = uuid4().hex
+        try:
+            credential = self._request_spawn(template, instance_id)
+        except ServerError as err:
+            self._abort_spawn(key, run_id)
+            self._raise_spawn_error(template, err)
+        child: Tessera | None = None
+        try:
+            child = self._start_child(
+                template,
+                loaded,
+                baselines,
+                grant,
+                key,
+                instance_id=instance_id,
+                credential=credential,
+            )
+            with self._spawn_lock:
+                self._children.append(child)
+        except Exception:
+            if child is None:
+                self._abort_spawn(key, run_id)
+            else:
+                child.close()
+            raise
+        return child
 
     @contextmanager
     def _exchange_principal(
@@ -1146,7 +1295,12 @@ class Tessera:
         """
         if self._closed:
             return
+        for child in list(self._children):
+            child.close()
         self._closed = True
+        if self._parent is not None and self._spawn_key is not None:
+            self._parent._release_spawn(self._spawn_key)
+            self._parent._forget_child(self)
         if self._bypass_detach is not None:
             self._bypass_detach()
             self._bypass_detach = None
@@ -1162,11 +1316,10 @@ class Tessera:
             self._leases.settle()
         if self._named is not None:
             self._named.settle()
-        if self._connection is not None:
-            self._connection.close()
+        self._close_remote()
         if self._listener is not None:
             self._listener.join()
-        if self._audit is not None:
+        if self._owns_audit and self._audit is not None:
             self._audit.close()
 
     def __enter__(self) -> Self:
@@ -1184,6 +1337,18 @@ class Tessera:
             exc_info: Exception information supplied by the `with` statement.
         """
         self.close()
+
+    def _close_remote(self) -> None:
+        """Close the control-plane client this process opened.
+
+        A parent closes its server connection. A spawned child closes the
+        HTTP client that carries its own credential.
+        """
+        if self._connection is not None:
+            self._connection.close()
+        if self._spawn_http is not None:
+            self._spawn_http.close()
+            self._spawn_http = None
 
     def _resolve_approval(self, decision: Decision) -> Decision:
         """Ask the approval handler and commit the action when it grants.
@@ -1274,7 +1439,7 @@ class Tessera:
         connection = self._connection
         if connection is None:
             raise ServerError("approval requires a control plane")
-        task = current_task(self._instance_id)
+        task = self._active_task()
         principal = decision.action.principal
         body: dict[str, object] = {
             "action": {
@@ -1457,7 +1622,7 @@ class Tessera:
         Args:
             action: Action that was allowed.
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         if task is not None and action.kind in {ActionKind.MODEL, ActionKind.TOOL}:
             task.steps += 1
         if self._tracker is not None:
@@ -1474,7 +1639,7 @@ class Tessera:
         Returns:
             The runtime state for this client.
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         tracker = self._tracker
         tokens = 0 if tracker is None else tracker.tokens_today()
         if self._leases is not None:
@@ -1506,7 +1671,7 @@ class Tessera:
             concurrent_runs=max(0, len(active_tasks(self._instance_id)) - 1),
             quota_usage=self._quota_usage(action, run_id),
             recent_denials=self._recent_denials(),
-            chain=_current_chain(),
+            chain=self._chain(),
             supervisor=self._supervisor_id(),
         )
 
@@ -1517,7 +1682,7 @@ class Tessera:
             The run binding, then the instance binding, then the first static
             supervisor. `None` when none of those is set.
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         run = None if task is None else task.supervisor
         return resolve_supervisor(run, self._bound_supervisor, self._static_supervisors())
 
@@ -1576,7 +1741,7 @@ class Tessera:
             if not self._suspended:
                 self.suspend()
             return
-        task = current_task(self._instance_id)
+        task = self._active_task()
         if task is None:
             return
         with self._revoked_lock:
@@ -1588,7 +1753,7 @@ class Tessera:
         Args:
             cost: Dollars to add. A call with no active task is ignored.
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         if task is None:
             return
         task.cost_usd += cost
@@ -1699,7 +1864,7 @@ class Tessera:
         policy = self._policy
         if policy is None:
             return
-        task = current_task(self._instance_id)
+        task = self._active_task()
         run_id = None if task is None else task.id
         principal = None if action.principal is None else action.principal.user
         moment = datetime.now(UTC)
@@ -1729,7 +1894,7 @@ class Tessera:
         if policy is None:
             return
         action = _with_principal(Action.model(model))
-        task = current_task(self._instance_id)
+        task = self._active_task()
         run_id = None if task is None else task.id
         principal = None if action.principal is None else action.principal.user
         moment = datetime.now(UTC)
@@ -1806,7 +1971,7 @@ class Tessera:
         reserved = model_reservation(chars, cap)
         cost = float(estimate_cost(name, incoming, cap, self._price_table))
         action = _with_principal(Action.model(name))
-        task = current_task(self._instance_id)
+        task = self._active_task()
         run_id = None if task is None else task.id
         principal = None if action.principal is None else action.principal.user
         legacy = 0
@@ -1990,6 +2155,455 @@ class Tessera:
         self._write_decision(decision, capture_content=False)
         raise Denied(decision)
 
+    def _init_spawn_state(self) -> None:
+        """Set the fields spawn uses on every client, parent or child."""
+        self._parent: Tessera | None = None
+        self._inherited_task: Task | None = None
+        self._inherited_principal: Principal | None = None
+        self._inherited_chain: tuple[str, ...] = ()
+        self._parent_instance_id: str | None = None
+        self._owns_audit = True
+        self._spawn_lock = threading.Lock()
+        self._spawn_open: dict[str, int] = {}
+        self._spawn_runs: dict[tuple[str, str], int] = {}
+        self._children: list[Tessera] = []
+        self._spawn_key: str | None = None
+        self._spawn_http = None
+        self._spawn_credential = None
+        self._spawn_refresh_at = 0.0
+
+    def _active_task(self) -> Task | None:
+        """Return this client's task, or the run it inherited from its parent.
+
+        Returns:
+            The innermost task for this instance. A spawned client with no
+            task of its own uses the task that was active when it was spawned.
+        """
+        own = current_task(self._instance_id)
+        if own is not None:
+            return own
+        return self._inherited_task
+
+    def _chain(self) -> tuple[str, ...]:
+        """Return the call chain for this evaluation.
+
+        Returns:
+            The chain in the current context, or the chain inherited at spawn.
+        """
+        live = _current_chain()
+        if live:
+            return live
+        return self._inherited_chain
+
+    def _run_is_revoked(self, run_id: str) -> bool:
+        """Return whether this client has recorded a revoked run.
+
+        Args:
+            run_id: Run identifier.
+
+        Returns:
+            `True` when that run is in this client's revoked set.
+        """
+        with self._revoked_lock:
+            return run_id in self._revoked_runs
+
+    def _spawn_grant(self, template: str) -> SpawnGrant | None:
+        """Return the first spawn grant that matches a template name.
+
+        Args:
+            template: Template agent name.
+
+        Returns:
+            The matching grant, or `None` when this agent may not spawn it.
+        """
+        policy = self._policy
+        if policy is None:
+            return None
+        for grant in policy.spawn_grants:
+            if matches_pattern(template, grant.template):
+                return grant
+        return None
+
+    def _load_template(self, template: str, policy: str | Path | AgentPolicy | None) -> AgentPolicy:
+        """Load the template policy and require its agent name.
+
+        Args:
+            template: Template agent name.
+            policy: Explicit policy, or `None` to read the local registry.
+
+        Returns:
+            The template document.
+
+        Raises:
+            ConfigError: If the policy is missing or names another agent.
+        """
+        chosen = policy
+        if chosen is None:
+            registry = self._registry
+            if registry is None:
+                raise ConfigError(f"template {template} needs a policy or a local registry entry")
+            entry = registry.find(template, self._environment)
+            if entry is None:
+                raise ConfigError(f"template {template} ({self._environment}) is not registered")
+            chosen = registry.resolve_policy(entry)
+        loaded = _load_agent(chosen)
+        if loaded.metadata.agent != template:
+            raise ConfigError(
+                f"template {template} does not match policy agent {loaded.metadata.agent}"
+            )
+        return loaded
+
+    def _reserve_spawn(self, template: str, grant: SpawnGrant) -> tuple[str, str | None]:
+        """Count one spawn against the grant's caps.
+
+        Args:
+            template: Template agent name, used when the grant refuses the spawn.
+            grant: Matching spawn grant.
+
+        Returns:
+            The counter key and the run id the per-run cap was charged to.
+            The run id is `None` when the grant has no per-run cap.
+
+        Raises:
+            Denied: If a cap is already reached, or a per-run cap has no run.
+        """
+        key = grant.template
+        task = self._active_task()
+        run_id = None if task is None else task.id
+        if grant.max_per_run is not None and run_id is None:
+            self._refuse_spawn(template, Reason.LIMIT)
+        with self._spawn_lock:
+            open_count = self._spawn_open.get(key, 0)
+            run_count = 0 if run_id is None else self._spawn_runs.get((run_id, key), 0)
+            over_concurrent = (
+                grant.max_concurrent is not None and open_count >= grant.max_concurrent
+            )
+            over_run = (
+                grant.max_per_run is not None
+                and run_id is not None
+                and run_count >= grant.max_per_run
+            )
+            blocked = over_concurrent or over_run
+            if not blocked:
+                self._spawn_open[key] = open_count + 1
+                if grant.max_per_run is not None and run_id is not None:
+                    self._spawn_runs[(run_id, key)] = run_count + 1
+        if blocked:
+            self._refuse_spawn(template, Reason.LIMIT)
+        return key, run_id if grant.max_per_run is not None else None
+
+    def _abort_spawn(self, key: str, run_id: str | None) -> None:
+        """Undo a reservation when the child never started.
+
+        Args:
+            key: Counter key returned by `_reserve_spawn`.
+            run_id: Run the per-run cap was charged to, or `None`.
+        """
+        self._release_spawn(key)
+        if run_id is None:
+            return
+        with self._spawn_lock:
+            run_key = (run_id, key)
+            count = self._spawn_runs.get(run_key, 0)
+            if count <= 1:
+                self._spawn_runs.pop(run_key, None)
+            else:
+                self._spawn_runs[run_key] = count - 1
+
+    def _release_spawn(self, key: str) -> None:
+        """Release one open child against a spawn grant.
+
+        Args:
+            key: Counter key returned by `_reserve_spawn`. The per-run count
+                stays charged.
+        """
+        with self._spawn_lock:
+            current = self._spawn_open.get(key, 0)
+            if current <= 1:
+                self._spawn_open.pop(key, None)
+            else:
+                self._spawn_open[key] = current - 1
+
+    def _forget_child(self, child: Tessera) -> None:
+        """Drop a child that has closed.
+
+        Args:
+            child: Child client that is closing.
+        """
+        with self._spawn_lock:
+            self._children = [item for item in self._children if item is not child]
+
+    def _refuse_spawn(self, template: str, reason: Reason) -> NoReturn:
+        """Audit a refused spawn and raise.
+
+        Args:
+            template: Template agent name.
+            reason: `not_granted` or `limit`.
+
+        Raises:
+            Denied: Always.
+        """
+        action = Action.agent(template)
+        version = "" if self._policy is None else self._policy.version
+        decision = Decision(Effect.DENY, reason, action, version, "agent:agents.may_spawn")
+        self._remember_denial(decision)
+        self._write_decision(decision, capture_content=False)
+        raise Denied(decision)
+
+    def _request_spawn(self, template: str, instance_id: str) -> RuntimeCredential | None:
+        """Register a child instance when this client has a runtime credential.
+
+        Args:
+            template: Template agent name.
+            instance_id: Instance id chosen for the child.
+
+        Returns:
+            The child credential, or `None` when this client is offline or
+            fail mode is open and the control plane cannot be reached.
+
+        Raises:
+            ServerError: When fail mode is closed and the grant cannot be
+                completed, or when the server refuses the spawn.
+        """
+        connection = self._connection
+        if connection is None:
+            return None
+        token = connection.access_token()
+        if token is None:
+            if self._fail_mode == "closed":
+                raise ServerError("runtime token is missing")
+            return None
+        task = self._active_task()
+        run_id = None if task is None or len(task.id) > _RUN_ID_LIMIT else task.id
+        try:
+            return spawn_credential(
+                connection._http,
+                access_token=token,
+                template=template,
+                instance_id=instance_id,
+                run_id=run_id,
+            )
+        except RemoteError as err:
+            if self._fail_mode == "closed":
+                raise ServerError("server is unreachable") from err
+            return None
+        except ServerError as err:
+            if str(err).startswith("spawn "):
+                raise
+            if self._fail_mode == "closed":
+                raise
+            return None
+
+    def _raise_spawn_error(self, template: str, err: ServerError) -> NoReturn:
+        """Map a control-plane spawn refusal onto a local denial.
+
+        Args:
+            template: Template agent name.
+            err: Error from `_request_spawn`.
+
+        Raises:
+            Denied: When the server refused the grant.
+            ServerError: For every other failure.
+        """
+        message = str(err)
+        if message == "spawn not_granted":
+            self._refuse_spawn(template, Reason.NOT_GRANTED)
+        if message == "spawn limit":
+            self._refuse_spawn(template, Reason.LIMIT)
+        if message == "spawn instance_revoked":
+            self._refuse_spawn(template, Reason.SUSPENDED)
+        raise err
+
+    def _start_child(
+        self,
+        template: str,
+        loaded: AgentPolicy,
+        baselines: Sequence[str | Path | BaselinePolicy] | None,
+        grant: SpawnGrant,
+        key: str,
+        *,
+        instance_id: str,
+        credential: RuntimeCredential | None,
+    ) -> Tessera:
+        """Build a child client from an attenuated policy.
+
+        Args:
+            template: Template agent name.
+            loaded: Template policy document.
+            baselines: Baselines applied before attenuation.
+            grant: Spawn grant that authorized the child.
+            key: Counter key the child releases on close.
+            instance_id: Instance id chosen for the child.
+            credential: Child runtime credential, or `None` for a local child.
+
+        Returns:
+            The child. It shares this client's audit log and does not close it.
+
+        Raises:
+            PolicyError: If a baseline applied to the template is invalid.
+            ServerError: If the credential names a different agent.
+        """
+        parent_policy = self._policy
+        if parent_policy is None:
+            raise ConfigError("policy is required")
+        effective = attenuate(
+            parent_policy,
+            build_effective_policy(loaded, _load_baselines(baselines)),
+            grant,
+        )
+        child = Tessera.__new__(Tessera)
+        self._configure_child(child, template, effective, key, instance_id)
+        try:
+            self._arm_child_server(child, credential)
+            _warn_unenforced(effective)
+            child._lifecycle("start")
+        except Exception:
+            self._disarm_child(child)
+            raise
+        return child
+
+    def _arm_child_server(self, child: Tessera, credential: RuntimeCredential | None) -> None:
+        """Attach event upload and the revocation stream to a spawned child.
+
+        Args:
+            child: Configured child that does not yet have a connection.
+            credential: Child runtime credential, or `None` to leave it local.
+
+        Raises:
+            ServerError: If the credential names a different agent.
+        """
+        connection = self._connection
+        if credential is None or connection is None:
+            return
+        if credential.agent != child._agent:
+            raise ServerError("server returned an invalid token response")
+        http = _new_http_client(connection.settings.url, connection.settings.timeout)
+        child._spawn_http = http
+        child._spawn_credential = credential
+        child._spawn_refresh_at = time.monotonic() + credential.expires_in * REFRESH_FRACTION
+        child._uploader = EventUploader(
+            http,
+            child._spawn_token,
+            child._agent,
+            child._instance_id,
+            connection.settings.spool_dir,
+        )
+        child._uploader.start()
+        child._listener = RevocationListener(http, child._spawn_token, child._on_revocation)
+        child._listener.start()
+
+    def _disarm_child(self, child: Tessera) -> None:
+        """Stop a child that failed before it was returned.
+
+        Args:
+            child: Child whose threads and HTTP client should stop. This does
+                not release the parent's spawn counters.
+        """
+        if child._uploader is not None:
+            child._uploader.stop()
+            child._uploader = None
+        if child._listener is not None:
+            child._listener.stop()
+        if child._spawn_http is not None:
+            child._spawn_http.close()
+            child._spawn_http = None
+        if child._listener is not None:
+            child._listener.join()
+            child._listener = None
+
+    def _spawn_token(self) -> str | None:
+        """Return this child's runtime JWT, refreshing it when it is old.
+
+        Returns:
+            The bearer token, or `None` when this client has no spawn credential.
+        """
+        http = self._spawn_http
+        credential = self._spawn_credential
+        if http is None or credential is None:
+            return None
+        if time.monotonic() < self._spawn_refresh_at:
+            return credential.access_token
+        with self._spawn_lock:
+            if time.monotonic() < self._spawn_refresh_at:
+                current = self._spawn_credential
+                if current is None:
+                    return credential.access_token
+                return current.access_token
+            try:
+                issued = refresh(http, credential.access_token)
+            except (ServerError, RemoteError):
+                return credential.access_token
+            self._spawn_credential = issued
+            self._spawn_refresh_at = time.monotonic() + issued.expires_in * REFRESH_FRACTION
+            return issued.access_token
+
+    def _configure_child(
+        self,
+        child: Tessera,
+        template: str,
+        effective: EffectivePolicy,
+        key: str,
+        instance_id: str,
+    ) -> None:
+        """Fill a child client that skips the normal constructor.
+
+        Args:
+            child: Uninitialized client.
+            template: Template agent name.
+            effective: Attenuated policy.
+            key: Counter key the child releases on close.
+            instance_id: Instance id chosen for the child.
+        """
+        child._init_spawn_state()
+        child._agent = template
+        child._instance_id = instance_id
+        child._parent = self
+        child._parent_instance_id = self._instance_id
+        child._spawn_key = key
+        child._owns_audit = False
+        child._inherited_task = self._active_task()
+        child._inherited_principal = current_principal()
+        child._inherited_chain = (*self._chain(), self._agent)
+        child._bound_supervisor = self._supervisor_id()
+        child._approval_handler = None
+        child._approval_wait = False
+        child._approval_mode = "raise"
+        child._suspended = False
+        child._refresh_rejected = False
+        child._bundle_suspended = False
+        child._bundle_unusable = False
+        child._environment = effective.environment
+        child._closed = False
+        child._mode = "offline"
+        child._fail_mode = "closed"
+        child._policy = effective
+        child._tracker = LimitTracker(effective)
+        child._audit = self._audit
+        child._connection = None
+        child._uploader = None
+        child._listener = None
+        child._leases = None
+        child._named = None
+        child._local = LocalQuotas()
+        child._effects = EffectLedger()
+        child._server_suspended = False
+        child._registry = None
+        child._registry_suspended = False
+        child._registry_stamp = None
+        child._registry_checked = 0.0
+        child._revoked_runs = set()
+        child._revoked_lock = threading.Lock()
+        child._denial_times = []
+        child._denial_lock = threading.Lock()
+        child._in_flight_model = 0
+        child._in_flight_tool = 0
+        child._flight_lock = threading.Lock()
+        child._price_table = self._price_table
+        child._bypass_detach = None
+        child._detect_bypass = False
+        child._wrapped_clients = None
+        child._registry_supervisors = ()
+
     def _task_revoked(self, task: Task | None) -> bool:
         """Return whether the active task's run was revoked.
 
@@ -2001,8 +2615,10 @@ class Tessera:
         """
         if task is None:
             return False
-        with self._revoked_lock:
-            return task.id in self._revoked_runs
+        if self._run_is_revoked(task.id):
+            return True
+        parent = self._parent
+        return parent is not None and parent._run_is_revoked(task.id)
 
     def _on_revocation(self, kind: str, subject: str) -> None:
         """Apply one revocation event.
@@ -2034,14 +2650,14 @@ class Tessera:
         Args:
             event: Lifecycle name, such as `start`, `stop`, or `policy_update`.
         """
-        self._write(
-            "lifecycle",
-            {
-                "event": event,
-                "policy_version": "none" if self._policy is None else self._policy.version,
-                "sdk_version": _sdk_version(),
-            },
-        )
+        fields: dict[str, object] = {
+            "event": event,
+            "policy_version": "none" if self._policy is None else self._policy.version,
+            "sdk_version": _sdk_version(),
+        }
+        if self._parent_instance_id is not None:
+            fields["parent_instance_id"] = self._parent_instance_id
+        self._write("lifecycle", fields)
 
     def _arm_bypass(self) -> None:
         """Wrap provider HTTP calls when detection is requested.
@@ -2123,7 +2739,7 @@ class Tessera:
             event_type: Audit event type.
             fields: Type-specific fields.
         """
-        task = current_task(self._instance_id)
+        task = self._active_task()
         agent = self._agent if self._policy is None else self._policy.agent
         environment = self._environment if self._policy is None else self._policy.environment
         payload: dict[str, object] = {
@@ -2132,6 +2748,8 @@ class Tessera:
             "instance": self._instance_id,
             "task": None if task is None else task.id,
         }
+        if self._parent_instance_id is not None:
+            payload["parent_instance_id"] = self._parent_instance_id
         if task is not None and task.supervisor:
             payload["supervisor"] = task.supervisor
         payload.update(fields)
