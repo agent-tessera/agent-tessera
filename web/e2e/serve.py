@@ -88,14 +88,12 @@ _CHAIN_APPROVAL_SPAN = "3333333333333333"
 _CHAIN_ERROR_SPAN = "4444444444444444"
 _CHAIN_TRACE_ID = "0af0af0af0af0af0af0af0af0af0af0a"
 _PENDING_APPROVAL_ID = "01JE2E2EAPPROVE0000000001"
-_PALETTE_NOW = datetime(2026, 11, 9, 19, 0, tzinfo=UTC)
-# Docs screenshots need a recent run and an unexpired approval; e2e specs
-# keep the fixed date.
-_CHAIN_START = (
-    datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(minutes=45)
-    if os.environ.get("DOCS_SCREENSHOTS") == "1"
-    else datetime(2026, 11, 9, 18, 0, tzinfo=UTC)
-)
+# Access footprint and similar windows are measured from the real clock.
+# A fixed calendar date ages out of those windows and the console then
+# shows declared grants with no observed usage.
+_SEED_NOW = datetime.now(UTC).replace(second=0, microsecond=0)
+_PALETTE_NOW = _SEED_NOW - timedelta(minutes=10)
+_CHAIN_START = _SEED_NOW - timedelta(minutes=45)
 _LIVE_RESOURCE = "live.tail"
 _LIVE_INTERVAL_S = 0.35
 

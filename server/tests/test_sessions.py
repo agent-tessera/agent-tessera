@@ -16,7 +16,7 @@ from tessera_server.config import Settings
 from tessera_server.db.migrate import downgrade_database, upgrade_database
 from tessera_server.db.models import AuditEntry
 from tessera_server.db.session import make_engine, session_factory
-from tessera_server.services.secrets import create_admin_key, rotate_admin_key
+from tessera_server.services.secrets import create_admin_key, parse_secret, rotate_admin_key
 from tessera_server.services.sessions import (
     create_admin_session,
     resolve_admin_session,
@@ -114,13 +114,45 @@ def test_key_login_stores_only_an_opaque_session(migrated: tuple[str, str]) -> N
         assert signed.headers["location"] == "/app/overview"
         cookie = str(client.cookies.get("tessera_admin"))
         assert cookie.startswith("tss_")
-        assert admin.split("_")[2] not in cookie
+        parsed = parse_secret(admin, prefix="tsa")
+        assert parsed is not None
+        key_id, secret = parsed
+        assert secret not in cookie
         assert "max-age=86400" in signed.headers["set-cookie"].lower()
         assert client.get("/v1/me", follow_redirects=False).status_code == 200
     rows = _audit_rows(url, "admin_login")
     assert len(rows) == 1
-    assert rows[0].actor == f"admin:{admin.split('_')[1]}"
+    assert rows[0].actor == f"admin:{key_id}"
     assert rows[0].payload == {"method": "key", "session": cookie.split("_")[1]}
+
+
+def test_login_cookie_omits_a_secret_that_starts_with_an_underscore(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upgrade_database(database_url)
+    monkeypatch.setattr(
+        "tessera_server.services.secrets.secrets.token_urlsafe",
+        lambda _nbytes: "_lead_and_mid_underscore",
+    )
+    engine = make_engine(database_url)
+    try:
+        with session_factory(engine)() as session:
+            admin = create_admin_key(session, "ops")
+    finally:
+        engine.dispose()
+    monkeypatch.undo()
+    try:
+        parsed = parse_secret(admin, prefix="tsa")
+        assert parsed is not None
+        _key_id, secret = parsed
+        assert secret.startswith("_")
+        with TestClient(create_app(_settings(database_url))) as client:
+            signed = client.post("/login", data={"admin_key": admin}, follow_redirects=False)
+            assert signed.headers["location"] == "/app/overview"
+            cookie = str(client.cookies.get("tessera_admin"))
+            assert secret not in cookie
+    finally:
+        downgrade_database(database_url)
 
 
 def test_logout_ends_the_session_on_the_server(migrated: tuple[str, str]) -> None:
